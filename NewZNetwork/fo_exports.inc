@@ -47,6 +47,8 @@ FO_EXPORT int Send_LOBBY_ROOM_CREATE_EX(const wchar_t* title, const wchar_t* pas
     g_FoRoom.perkUse     = 1;
     g_FoRoom.thirdView   = 0;
     g_FoMyTeam = 1;
+    FoRosterClearPlanned(); FoRosterReconcile(g_FoMyTeam);   // bots fill the empty seats of the new room
+    FoLoadoutDump("room created/joined");
     g_RoomCreateRequested = true;
     g_MatchStartSent = false;
     InterlockedExchange(&g_FoMatchActive, 0);
@@ -96,6 +98,8 @@ FO_EXPORT int Send_LOBBY_ROOM_ENTER(int roomNumber, const wchar_t* password, int
     WCopy(joined.leader, 16, g_Me.nick); joined.leaderId = g_Me.userId; joined.curUsers = 1; joined.state = 0;
     g_FoRoom = joined; g_FoRoom.active = true;
     g_FoMyTeam = 1;
+    FoRosterClearPlanned(); FoRosterReconcile(g_FoMyTeam);   // bots fill the empty seats of the new room
+    FoLoadoutDump("room created/joined");
     g_RoomCreateRequested = true;
     g_MatchStartSent = false;
     InterlockedExchange(&g_FoMatchActive, 0);
@@ -118,8 +122,10 @@ FO_EXPORT int Send_LOBBY_ROOM_INFO(int b) {
     return 1;
 }
 FO_EXPORT int Send_LOBBY_REFRESH_ROOM_INFO(unsigned a1, unsigned a2, unsigned a3, unsigned a4, unsigned a5, unsigned a6, unsigned a7, unsigned a8, unsigned a9) {
-    Log("[Proxy] Send_LOBBY_REFRESH_ROOM_INFO(%u,%u,%u,%u,%u,%u,%u,%u,%u) -> room list", a1, a2, a3, a4, a5, a6, a7, a8, a9);
-    FoPost(JobLobbyRoomList, "LobbyRoomList(refresh)");
+    // The lobby polls this several times per second (ping refresh of the visible rows). The real
+    // server answers with per-room count/ping updates; nothing changes offline, so stay quiet.
+    static unsigned calls = 0;
+    if ((calls++ % 100) == 0) Log("[Proxy] Send_LOBBY_REFRESH_ROOM_INFO(%u,%u,%u,...) x%u -> no-op (list unchanged)", a1, a2, a3, calls);
     return 1;
 }
 FO_EXPORT int Send_LOBBY_MODE_MAP(int mode, int map) {
@@ -134,6 +140,7 @@ FO_EXPORT int Send_LOBBY_LEAVE() {
 FO_EXPORT int Send_ROOM_LEAVE() {
     Log("[Proxy] Send_ROOM_LEAVE() -> back to the lobby");
     InterlockedExchange(&g_FoMatchActive, 0);
+    FoRosterClearPlanned();
     g_MatchStartSent = false;
     g_RoomCreateRequested = false;
     g_IsHost = false;
@@ -143,6 +150,7 @@ FO_EXPORT int Send_ROOM_LEAVE() {
 FO_EXPORT int Send_ROOM_USER_TEAM(int team) {
     Log("[Proxy] Send_ROOM_USER_TEAM(%d)", team & 0xFF);
     g_FoMyTeam = (team & 0xFF) ? (team & 0xFF) : 1;
+    FoRosterReconcile(g_FoMyTeam);   // the host takes a seat on its side: one bot of that side leaves, the other side is topped up
     FoPost(JobRoomUserInfo, "RoomUserInfo(team)");
     return 1;
 }
@@ -159,14 +167,88 @@ FO_EXPORT int Send_ROOM_GAME_READY() {
     Log("[Proxy] Send_ROOM_GAME_READY() -> acknowledged (leader is always ready offline)");
     return 1;
 }
+// ---------------------------------------------------------------------------
+// Match end. When the play time runs out the in-process GameServer calls Send_HOST_GAME_TIMEOUT() and waits for the match service.
+// The original ZNetwork handlers (decompiled_znetwork.c): NotifyRoundEnd (FUN_100a4d00): hd+0x33c = 4, HOST_GAME_ROUND_END();
+// result packet (FUN_100a6a30 / FUN_100a69a0): hd+0x370 / +0x374 = winning team (client mirror sd+0xEB8 / +0xEBC; 1, 2 or 3 = draw);
+// NotifyGameEnd (FUN_100a4d60): sd+0x34 = 3, sd+0xE84 = 5, hd+0x33c = 5, HOST_GAME_SCORE(), HOST_GAME_END(flag), GAME_END(flag).
+// Offline there is no service, so the answers are delivered here: round end at once, game end kFoMatchEndDelayMs later.
+// ---------------------------------------------------------------------------
+static volatile LONG g_FoMatchEndStage = 0;   // 0 playing, 1 round end queued, 2 waiting for the game-end delay, 3 game end delivered
+static DWORD g_FoMatchEndAt = 0;
+static const DWORD kFoMatchEndDelayMs = 4000;
+static uint32_t FoMatchWinner() {             // like the client's own GAME_END handler: team scores at *(GameClient+0x4A8714) + 0x2F18 / +0x2F1C
+    HMODULE gc = GetModuleHandleA("GameClient.dll"); uint32_t p = 0, s1 = 0, s2 = 0;
+    if (!gc || !FoRd32((uintptr_t)gc + 0x4A8714, &p) || !p) return 3;
+    if (!FoRd32(p + 0x2F18, &s1) || !FoRd32(p + 0x2F1C, &s2)) return 3;
+    Log("[Proxy] match end: team scores %d : %d", (int)s1, (int)s2);
+    return ((int)s1 > (int)s2) ? 1u : ((int)s1 < (int)s2) ? 2u : 3u;
+}
+static void JobMatchRoundEnd(const FoJob&) {
+    const uint32_t win = FoMatchWinner();
+    HD32(0x370) = win; HD32(0x374) = win; SD32(0xEB8) = win; SD32(0xEBC) = win;
+    HD32(0x33C) = 4;
+    Log("[Proxy] Delivering HOST_GAME_ROUND_END (winner %u) -- game end follows in %lu ms", (unsigned)win, (unsigned long)kFoMatchEndDelayMs);
+    CallCb("HOST_GAME_ROUND_END");
+    CallCb("GAME_ROUND_END");
+    g_FoMatchEndAt = GetTickCount() + kFoMatchEndDelayMs;
+    InterlockedExchange(&g_FoMatchEndStage, 2);
+}
+static void JobMatchGameEnd(const FoJob&) {
+    SD32(0x34) = 3; SD32(0xE84) = 5; HD32(0x33C) = 5;
+    Log("[Proxy] Delivering HOST_GAME_SCORE, HOST_GAME_END(0), GAME_END(0)");
+    CallCb("HOST_GAME_SCORE");
+    CallCb1("HOST_GAME_END", 0);
+    CallCb1("GAME_END", 0);
+}
+static void FoMatchEndTick() {                // from Tick() (declared in fo_bot.inc)
+    if (g_FoMatchEndStage == 2 && (int)(GetTickCount() - g_FoMatchEndAt) >= 0) {
+        InterlockedExchange(&g_FoMatchEndStage, 3);
+        FoPost(JobMatchGameEnd, "MatchGameEnd");
+    }
+}
+FO_EXPORT int Send_HOST_GAME_TIMEOUT() {
+    Log("[Proxy] Send_HOST_GAME_TIMEOUT() -> 1 (play time is over: queueing round end + game end)");
+    if (g_FoMatchEndStage == 3 && GetTickCount() - g_FoMatchEndAt > 30000) InterlockedExchange(&g_FoMatchEndStage, 0);   // a previous match ended without Send_GAME_LEAVE
+    if (InterlockedCompareExchange(&g_FoMatchEndStage, 1, 0) == 0) FoPost(JobMatchRoundEnd, "MatchRoundEnd");
+    return 1;
+}
 FO_EXPORT int Send_GAME_LEAVE() {
     Log("[Proxy] Send_GAME_LEAVE() -> match over, back to the room");
+    InterlockedExchange(&g_FoMatchEndStage, 0);
     InterlockedExchange(&g_FoMatchActive, 0);
     g_MatchStartSent = false;
     g_IsHost = false;
     g_ServerHostData.hostMode = 0; g_ServerHostData.isRoomOwner = 0;
     SD32(0xE84) = 0; SD8(0xE80) = 0; SD32(0xE88) = 0;
     FoPost(JobAfterGameLeave, "AfterGameLeave");
+    return 1;
+}
+
+// In-match loadout requests from the in-process GameServer.dll (host side).
+// Send_HOST_GAME_WEAPON_CHANGE(u8 userIndex, u16 serial x5) = RequestChangeWeapon (loadout key in game):
+// the original answers NotifyUserWeaponInfo -> hd entry weapons/customs rewritten -> HOST_GAME_WEAPON_CHANGE() (no args).
+FO_EXPORT int Send_HOST_GAME_WEAPON_CHANGE(int userIndex, int s1, int s2, int s3, int s4, int s5) {
+    const int serials[5] = { s1 & 0xFFFF, s2 & 0xFFFF, s3 & 0xFFFF, s4 & 0xFFFF, s5 & 0xFFFF };
+    Log("[Proxy] Send_HOST_GAME_WEAPON_CHANGE(user=%u serials=%d,%d,%d,%d,%d)", userIndex & 0xFF, serials[0], serials[1], serials[2], serials[3], serials[4]);
+    for (int i = 0; i < 5; i++) {
+        if (!serials[i]) continue;
+        const uint8_t* rec = FoItemBySerial((uint32_t)serials[i]);
+        const FoCatItem* c = FoCatOfRec(rec);
+        const int o = c ? FoEquipOrdinal(c->itemType) : -1;
+        if (o >= 2) g_FoEquipped[o] = (uint32_t)serials[i];
+        else Log("[Proxy]   serial %d is not an owned weapon (type 0x%02X) -- ignored", serials[i], c ? c->itemType : 0);
+    }
+    FoSyncInventoryToSd();
+    FoWriteHostUserEquip();
+    FoPostCb("HOST_GAME_WEAPON_CHANGE");
+    return 1;
+}
+// Send_HOST_GAME_USER_EQUIP(u8 userIndex) = RequestUserEquip -> NotifyUserEquipInfo -> HOST_GAME_USER_EQUIP(userIndex).
+FO_EXPORT int Send_HOST_GAME_USER_EQUIP(int userIndex) {
+    Log("[Proxy] Send_HOST_GAME_USER_EQUIP(user=%u)", userIndex & 0xFF);
+    FoWriteHostUserEquip();
+    FoPostCbArgs("HOST_GAME_USER_EQUIP", 1, (uint32_t)(userIndex & 0xFF));
     return 1;
 }
 

@@ -5,6 +5,7 @@
 //  of accidentally overwriting unrelated data/code that matches by 4 bytes.
 // ============================================================================
 
+#include <winsock2.h>
 #include <windows.h>
 #include <psapi.h>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <intrin.h>
 
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 // The crash dumper intentionally probes arbitrary addresses under SEH. Keep
 // those probes outside ASan instrumentation so ASan doesn't abort before the
@@ -290,6 +292,8 @@ struct ItemInfo {
 // and overlay the small structure at its beginning -- the existing code
 // reading/writing fields by name (g_ServerData.xxx) continues to work as is.
 static uint8_t g_ServerDataBuffer[65536] = { 0 };
+static int FoScoreListCount();   // fo_bot.inc: entries in GameClient's player-info list
+
 
 static ServerData& g_ServerData = *reinterpret_cast<ServerData*>(g_ServerDataBuffer);
 
@@ -601,6 +605,7 @@ static void __stdcall HookedDispatcher(int* param_1, uint32_t param_2, uint32_t 
         }
         if (idx >= 0) {
             seenNames[idx].count++;
+            if (strcmp(nameBuf, "Player.RequestPlayerInfo") == 0) { static int s_rpi = 0; if (++s_rpi <= 40) Log("[Proxy] RequestPlayerInfo call #%d tick=%lu playerInfoListCount=%d", s_rpi, (unsigned long)GetTickCount(), FoScoreListCount()); }
             if (seenNames[idx].count <= kLogPerNameLimit) {
                 Log("[Proxy] DISPATCH \"%s\" (occurrence %d for this name): param_1=0x%p param_3=0x%08X param_4=0x%08X",
                     nameBuf, seenNames[idx].count, (void*)param_1, param_3, param_4);
@@ -953,7 +958,11 @@ static void CallCallbackInt1Safe(const char* name, int arg) {
 // Profile, inventory/hangar, rooms/maps, chat, friends, mail, clan -- all
 // written into the sd/hd buffers with the ORIGINAL DLL's layouts and
 // answered from Tick() through a job queue. See fo_world.inc.
+#include "fo_botnet.inc"       // in-process network-client bots + roster (port of tools/fobot)
 #include "fo_world.inc"
+#include "fo_loadlog.inc"       // loadout / inventory / catalogue logging
+#include "fo_botclass.inc"      // bot class system (loadouts from the shop catalogue)
+#include "fo_bot.inc"          // Phase 0 bot probe (marker-file triggered, see docs/bots_phase0a.md)
 
 // ============ Main Exports ============
 extern "C" __declspec(dllexport) void* GetServerData() {
@@ -1017,6 +1026,7 @@ extern "C" __declspec(dllexport) void Tick() {
 
     // Deliver the queued "server answers" (room entry, hangar, clan, chat...).
     FoRunQueuedJobs();
+    FoBotProbeTick();   // no-op unless C:\fearonline\bot_probe.txt exists during a match
 
     if (!loggedOnce && callCount > 2) {
         Log("[Proxy] Tick() is being called regularly -- reasserting buffer invariants each tick");
@@ -1601,8 +1611,15 @@ extern "C" __declspec(dllexport) int Send_ROOM_GAME_START() {
         const int32_t mapIndex = g_FoRoom.active ? (int32_t)g_FoRoom.mapIndex : 518;
         *reinterpret_cast<int32_t*>(sd + 0x440) = mapIndex;              // map index copy read at match start
         *reinterpret_cast<int32_t*>(sd + 0x464) = mapIndex;
+        FoGameUsersReset();
+        FoWriteGameUserRow();
         InterlockedExchange(&g_FoMatchActive, 1);                        // stop FoReassertSd() from rewriting +0x450/+0x43D
         g_FoRoom.state = 1;
+        // What GameServer.dll will spawn us with (character / weapons / wear / custom / perks):
+        // the hd user-table entry, read at player creation and at every respawn.
+        FoWriteHostUserEquip();
+        FoRosterStartMatch();     // bots of the roster: user-table entries now, engine clients as soon as the server socket answers
+        FoCatalogDumpFile(); FoLoadoutDump("Start Host (host + bots: what GameServer spawns them with)"); FoInventoryDump("Start Host");
         *reinterpret_cast<int32_t*>(sd + 0xE84) = 1;
         *reinterpret_cast<uint8_t*>(sd + 0x43D) = 1;
         *reinterpret_cast<uint8_t*>(sd + 0xE80) = 1;
@@ -1775,6 +1792,7 @@ static void DeliverPendingBeginRound() {
     *reinterpret_cast<uint32_t*>(hd + 0x390) = 3;   // entry 0: state = in round
     *reinterpret_cast<uint8_t*>(hd + 0x395) = 1;    // entry 0: loaded
     *reinterpret_cast<uint32_t*>(hd + 0x340) = (uint32_t)round;
+    for (int k = 1; k < 20; k++) { uint8_t* ent = hd + 0x388 + k * 0x60; if (ent[4]) *reinterpret_cast<uint32_t*>(ent + 8) = 3; }   // original handler: every present user -> state 3
     *reinterpret_cast<int32_t*>(hd + 0x33c) = 3;
     Log("[Proxy] Delivering HOST_GAME_BEGIN_ROUND (round %ld) -- hostdata+0x33c=3, +0x340=%ld, user0 state=3", round, round);
     CallCallbackNotification("HOST_GAME_BEGIN_ROUND");
@@ -1803,9 +1821,9 @@ static void DeliverPendingBeginRound() {
     X(HOST_GAME_PVE_HELP) X(HOST_GAME_PVE_RANK) X(HOST_GAME_RESPAWN) \
     X(HOST_GAME_RESPAWN_COMPLETE) X(HOST_GAME_ROUND_END_PVE) \
     X(HOST_GAME_START_WATCH) X(HOST_GAME_SUPER_DEFUSING_KIT) \
-    X(HOST_GAME_TIMEOUT) X(HOST_GAME_USER_DEATH) \
-    X(HOST_GAME_USER_EQUIP) X(HOST_GAME_USER_ITEM) \
-    X(HOST_GAME_USER_KILL) X(HOST_GAME_WEAPON_CHANGE) \
+    X(HOST_GAME_USER_DEATH) \
+    X(HOST_GAME_USER_ITEM) \
+    X(HOST_GAME_USER_KILL) \
     X(HOST_GAME_ZOMBIE) X(LOBBY_CLAN_ROOM_INFO) \
     X(LOBBY_REFRESH_CLAN_ROOM_INFO) X(LOBBY_ROOM_CREATE) \
     X(LOBBY_ROOM_MAKE) X(PURCHASE_FINALIZE) X(PURCHASE_INIT) \
@@ -2177,6 +2195,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         // Engine.exe is also already loaded (it loaded GameClient.dll).
         ApplyAllPatches();
     } else if (reason == DLL_PROCESS_DETACH) {
+        FoRosterShutdownAll();
         if (g_LogFile) {
             Log("[Proxy] DLL_PROCESS_DETACH reserved=0x%p roomCreateRequested=%d matchStartSent=%d lastDispatch=\"%s\"",
                 reserved, g_RoomCreateRequested ? 1 : 0, g_MatchStartSent ? 1 : 0,

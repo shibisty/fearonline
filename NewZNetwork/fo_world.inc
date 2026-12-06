@@ -129,6 +129,8 @@ static bool CallCb3(const char* name, uint32_t a, uint32_t b, uint32_t c) { retu
 // Deferred "server answer" jobs, executed from Tick()
 // ---------------------------------------------------------------------------
 struct FoJob;
+static void FoLoadoutDump(const char* why);              // fo_loadlog.inc
+static bool FoJobChangesLoadout(const char* tag);
 typedef void (*FoJobFn)(const FoJob& j);
 struct FoJob {
     FoJobFn     fn;
@@ -151,6 +153,7 @@ static void FoRunQueuedJobs() {
         InterlockedIncrement(&g_FoJobHead);
         Log("[Proxy] job(%s) from Tick(): a=%d b=%d c=%d d=%d", j.tag, j.a, j.b, j.c, j.d);
         j.fn(j);
+        if (FoJobChangesLoadout(j.tag)) FoLoadoutDump(j.tag);   // equipment-related job: log the resulting loadout
     }
     InterlockedExchange(&g_FoJobsRunning, 0);
 }
@@ -193,18 +196,29 @@ struct FoProfile {
 };
 static FoProfile g_Me = {
     L"TestUser", 1,          // userId == my room user index (sd+0x000 / record+0) -- keep them equal
-    10, 1, 12345,
+    10, 1, 20000,            // level is recomputed from exp via ClassInfo (20000 -> level 10 "SSG05")
     20, 12, 8, 0, 150, 90, 30,
     5, 8, 300, 12,
     40, 30, 120, 20, 60,
     999999ull, 999999ull
 };
 
+// ClassInfo.csv: level whose [ExpMin, ExpMax] contains exp (the UI shows the same table's rank names).
+static uint32_t FoLevelFromExp(uint32_t exp) {
+    uint32_t level = 1;
+    for (size_t i = 0; i < g_FoClassCount; i++) if (exp >= g_FoClasses[i].expMin && exp <= g_FoClasses[i].expMax) { level = g_FoClasses[i].level; break; }
+    if (g_FoClassCount && exp > g_FoClasses[g_FoClassCount - 1].expMax) level = g_FoClasses[g_FoClassCount - 1].level;
+    return level;
+}
+
 static void FoWriteProfile() {
+    g_Me.level = FoLevelFromExp(g_Me.exp);
     WCopy(SDW(0x004), 30, g_Me.nick);
     SD32(0x038) = g_Me.grade;             // 1..5 (NotifyUserGrade), 0 would break the icon
     SD32(0x040) = g_Me.level;
-    SD32(0x048) = g_Me.userId; SD32(0x04C) = 0;
+    // 2026-11-10: +0x48/+0x4C is the player's EXP (u64), not an id: the in-game "Player.GetMyExp" script
+    // command (GameClient FUN_10089550) returns *(int*)(sd+0x48), and SetMyInfo_Sh passes it next to the level.
+    SD32(0x048) = g_Me.exp; SD32(0x04C) = 0;
     SD32(0x050) = 0; SD32(0x054) = 0; SD32(0x058) = 0; SD32(0x05C) = 0;
     SD32(0x060) = g_Me.pvpGames; SD32(0x064) = g_Me.pvpWin; SD32(0x068) = g_Me.pvpLose; SD32(0x06C) = g_Me.pvpDraw;
     SD32(0x070) = g_Me.kill; SD32(0x074) = g_Me.death; SD32(0x078) = g_Me.headshot; SD32(0x07C) = 0;
@@ -411,6 +425,67 @@ static void FoBuildDefaultInventory() {
         g_FoEquipped[0], g_FoEquipped[1], g_FoEquipped[2], g_FoEquipped[3], g_FoEquipped[4], g_FoEquipped[5], g_FoEquipped[6]);
 }
 
+// Host-side (GetServerHostData) user table entry 0 = me: what the in-process GameServer.dll
+// spawns us with. Layout of the 0x60-byte entry at hd+0x388 (ORIGINAL FUN_100a63a0 =
+// NotifyUserEquipInfo writer; GameServer reads +0x14 at player creation (model) and
+// +0x18.. at respawn (weapons, FUN_10162430 in GameServer.dll)):
+//   +0x00 u32 user index   +0x04 u8 valid   +0x08 u32 state   +0x0D u8 loaded   +0x10 u8 equip-updated
+//   +0x14 u32 character itemIndex          +0x18..+0x28 u32 weapon itemIndex x5 (slots 0x15..0x19)
+//   +0x2C..+0x38 u32 wear itemIndex x4     +0x3C..+0x50 u32 custom part itemIndex x6 (by part ordinal)
+//   +0x54..+0x5C u32 perk itemIndex x3
+static int g_FoMyTeam = 1;   // 1/2; also selects the character faction for the match
+static uint32_t FoItemIndexOfSerial(uint32_t serial) { const uint8_t* r = serial ? FoItemBySerial(serial) : nullptr; return r ? R32(r, 4) : 0; }
+static void FoWriteHostUserEquip() {
+    uint8_t* e = g_ServerHostDataBuffer + 0x388;
+    R32(e, 0x00) = 1;                         // my user index (== sd+0x000)
+    R8(e, 0x04)  = 1;                         // valid
+    uint32_t charSerial = (g_FoMyTeam == 2) ? g_FoEquipped[1] : g_FoEquipped[0];
+    if (!charSerial) charSerial = g_FoEquipped[0] ? g_FoEquipped[0] : g_FoEquipped[1];
+    const uint8_t* ch = charSerial ? FoItemBySerial(charSerial) : nullptr;
+    R32(e, 0x14) = ch ? R32(ch, 4) : 0;
+    for (int w = 0; w < 5; w++) R32(e, 0x18 + w * 4) = FoItemIndexOfSerial(g_FoEquipped[2 + w]);
+    for (int wr = 0; wr < 4; wr++) R32(e, 0x2C + wr * 4) = ch ? R32(ch, 0x38 + wr * 8) : 0;   // wear pairs {serial,itemIndex}
+    for (int c = 0; c < 6; c++) R32(e, 0x3C + c * 4) = 0;
+    if (g_FoEquipped[2]) {
+        for (size_t i = 0; i < g_FoPartCount; i++) {
+            const uint8_t* p = g_FoPartRecs[i];
+            if (R32(p, 4) != g_FoEquipped[2] || R8(p, 0x15) == 0) continue;
+            const uint32_t ord = R32(p, 0xC);
+            if (ord >= 1 && ord <= 6) R32(e, 0x3C + (ord - 1) * 4) = R32(p, 8);
+        }
+    }
+    for (int k = 0; k < 3; k++) R32(e, 0x54 + k * 4) = ch ? R32(ch, 0x20 + k * 8) : 0;        // perk pairs {serial,itemIndex}
+    Log("[Proxy] host loadout (hd+0x388): char=%u weapons=%u/%u/%u/%u/%u wear=%u/%u/%u/%u custom=%u/%u/%u/%u/%u/%u perks=%u/%u/%u",
+        R32(e, 0x14), R32(e, 0x18), R32(e, 0x1C), R32(e, 0x20), R32(e, 0x24), R32(e, 0x28),
+        R32(e, 0x2C), R32(e, 0x30), R32(e, 0x34), R32(e, 0x38),
+        R32(e, 0x3C), R32(e, 0x40), R32(e, 0x44), R32(e, 0x48), R32(e, 0x4C), R32(e, 0x50),
+        R32(e, 0x54), R32(e, 0x58), R32(e, 0x5C));
+}
+
+// Emulated network-client bots: full user-table entry written BEFORE the bot connects, so GameServer treats it like a real lobby
+// member (character/weapons/wear/perks present, loaded, state 3). Faction by room side like the host formula above
+// (side 1 ATC -> g_FoEquipped[0], side 2 TF -> g_FoEquipped[1]); weapons = the host's. Slot = userIdx-1.
+static bool FoApplyBotClass(uint8_t* e, int ui, int side);   // fo_botclass.inc
+static void FoWriteBotUserEquip(int ui, int side) {
+    uint8_t* hd = g_ServerHostDataBuffer;
+    const uint8_t* host = hd + 0x388;
+    uint8_t* e = hd + 0x388 + (ui - 1) * 0x60;
+    memcpy(e, host, 0x60);
+    R32(e, 0x00) = (uint32_t)ui; R8(e, 0x04) = 1; R32(e, 0x08) = 3; R8(e, 0x0D) = 1;
+    if (FoApplyBotClass(e, ui, side)) return;   // class loadout (fo_botclass.inc) replaces the copy of the host's equipment
+    uint32_t charSerial = (side == 2) ? g_FoEquipped[1] : g_FoEquipped[0];
+    if (!charSerial) charSerial = g_FoEquipped[0] ? g_FoEquipped[0] : g_FoEquipped[1];
+    const uint8_t* ch = charSerial ? FoItemBySerial(charSerial) : nullptr;
+    if (ch) {
+        R32(e, 0x14) = R32(ch, 4);
+        for (int wr = 0; wr < 4; wr++) R32(e, 0x2C + wr * 4) = R32(ch, 0x38 + wr * 8);
+        for (int k = 0; k < 3; k++) R32(e, 0x54 + k * 4) = R32(ch, 0x20 + k * 8);
+    }
+    Log("[Proxy] bot user-table entry userIdx=%d slot=%d side=%d char=%u weapons=%u/%u/%u/%u/%u", ui, ui - 1, side,
+        R32(e, 0x14), R32(e, 0x18), R32(e, 0x1C), R32(e, 0x20), R32(e, 0x24), R32(e, 0x28));
+}
+static void FoClearBotUserEquip(int ui) { uint8_t* e = g_ServerHostDataBuffer + 0x388 + (ui - 1) * 0x60; memset(e, 0, 0x60); }
+
 // ---------------------------------------------------------------------------
 // LOBBY USERS (LOBBY_USER_INFO vector sd+0x2600, 0x40-byte records)
 // ---------------------------------------------------------------------------
@@ -455,7 +530,6 @@ static uint8_t  g_FoRoomListRecs[8][0x118];
 static void*    g_FoRoomListPtrs[8];
 static uint16_t g_FoOpenMaps[64];
 static size_t   g_FoOpenMapCount = 0;
-static int      g_FoMyTeam = 1;
 static volatile LONG g_FoRoomSeq = 0;
 static volatile LONG g_FoMatchActive = 0;   // set by Send_ROOM_GAME_START, cleared on GAME_LEAVE/ROOM_LEAVE
 static DWORD    g_FoLastCreateTick = 0;
@@ -514,6 +588,17 @@ static void FoWriteRoomBlock(const FoRoom& r) {
     HD32(0x304) = r.mapIndex; HD32(0x308) = r.goalRound; HD32(0x30C) = r.goalKill; HD32(0x310) = 0; HD32(0x314) = r.goalTime; HD32(0x318) = 0;
 }
 
+// ORIGINAL AnswerLeaveSuccess (FUN_10087760 -> FUN_10002330): zero the room block and the 20 user slots.
+static void FoClearRoomBlock() {
+    SD32(0x374) = 0; SD8(0x43C) = 0; SD8(0x43D) = 0;
+    SD32(0x440) = 0; SD32(0x444) = 0; SD32(0x448) = 0; SD32(0x44C) = 0; SD32(0x450) = 0; SD32(0x458) = 0;
+    SD8(0x45C) = 0; SD8(0x45D) = 0;
+    memset(g_ServerDataBuffer + 0x37C, 0, 0x80);
+    memset(g_ServerDataBuffer + 0x3FC, 0, 0x20);
+    SD32(0x464) = 0; SD32(0x468) = 0; SD32(0x46C) = 0; SD32(0x470) = 0; SD32(0x474) = 0; SD32(0x478) = 0;
+    memset(g_ServerDataBuffer + 0x48C, 0, 20 * 0x74);
+}
+
 static void FoFillRoomListRec(uint8_t* rec, const FoRoom& r) {
     memset(rec, 0, 0x118);
     R32(rec, 0x00) = r.number; R32(rec, 0x04) = r.type;
@@ -561,6 +646,45 @@ static void FoWriteRoomUserRecord() {
     SDI32(0x3C) = g_FoMyTeam;
     SDI32(0x000) = 1;                     // "is me" index
     SDI32(0x44C) = g_FoRoom.active ? g_FoRoom.leaderId : 1;
+    // the bots of the roster take the other seats of the room (rows at slot userIdx-1, same layout)
+    for (int ui = 2; ui <= kFoRosterMax; ui++) {
+        uint8_t* br = g_ServerDataBuffer + 0x48C + (ui - 1) * 0x74;
+        memset(br, 0, 0x74);
+        if (g_FoRoster[ui].state != 1 && g_FoRoster[ui].state != 2) continue;
+        R32(br, 0x00) = (uint32_t)ui; R8(br, 0x04) = 1; R32(br, 0x08) = 1; R32(br, 0x0C) = 0;   // +0x08 room state: 0 = "Wait", 1 = "Ready" (ZNetwork FUN_10088620: server state 2 -> 1); bots are always ready, the leader stays 0
+        R32(br, 0x10) = (uint32_t)g_FoRoster[ui].side;
+        R32(br, 0x14) = (uint32_t)(5 + (ui * 7) % 40);
+        wchar_t nm[16]; FoRosterNick(ui, nm); WCopy(RW(br, 0x18), 16, nm);
+        RW(br, 0x48)[0] = L'\0';
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IN-GAME USER TABLE  sd+0xF38, 20 entries x 0xC0  (2026-11-15; scoreboard / HUD roster)
+// Writer in the original ZNetwork: FUN_100a59a0 (add/update), FUN_100a5e10 (remove).
+// Readers in GameClient: the row functions behind the scoreboard (name/team/grade/clan row, score row).
+//   +0x00 id (u32; "me" == sd[0xEE8], host == sd+0x44C)   +0x04 active (u8)   +0x08 state (1..5, 1 = normal)
+//   +0x0C team (1/2/0)   +0x10 grade   +0x14 nickname wchar[16]   +0x34..+0x40 clan marks (4 x u32)
+//   +0x44 clan name wchar[16]   +0x6C flag   +0x70.. score counters (kills/deaths/assists/ping..., 0 at start)
+// Identity fields are re-asserted every tick while a match runs; score counters are left alone.
+// ---------------------------------------------------------------------------
+static const int    kFoGameUserSlots  = 20;
+static const size_t kFoGameUserStride = 0xC0;
+static const size_t kFoGameUserBase   = 0xF38;
+
+static void FoGameUsersReset() {
+    memset(g_ServerDataBuffer + kFoGameUserBase, 0, kFoGameUserSlots * kFoGameUserStride);
+}
+
+static void FoWriteGameUserRow() {
+    uint8_t* e = g_ServerDataBuffer + kFoGameUserBase;          // slot 0 = me
+    R32(e, 0x00) = (uint32_t)SDI32(0x000);                        // my user index (1)
+    R8(e, 0x04)  = 1;
+    R32(e, 0x08) = 1;
+    R32(e, 0x0C) = (uint32_t)g_FoMyTeam;
+    R32(e, 0x10) = g_Me.grade;
+    WCopy(RW(e, 0x14), 16, g_Me.nick);
+    RW(e, 0x44)[0] = L'\0';                                      // no clan tag (FoClan* could fill it later)
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +1009,7 @@ static void FoWorldInitOnce() {
     FoChatInit();
     FoSeedSocial();
     FoClanClear();
-    FoWriteRoomUserRecord();
+    SDI32(0x000) = 1;                     // my user index (room slot written on room entry)
     Log("[Proxy] offline world initialised (profile, inventory, %u open maps, %u lobby rooms, friends, mail, chat deque)",
         (unsigned)g_FoOpenMapCount, (unsigned)g_FoLobbyRoomCount);
 }
@@ -898,7 +1022,56 @@ static void FoReassertSd() {
     FoSyncSocialVectors();
     FoClanSyncVectors();
     if (g_FoRoom.active && !g_FoMatchActive) FoWriteRoomBlock(g_FoRoom);
-    FoWriteRoomUserRecord();
+    if (g_FoRoom.active || g_FoMatchActive) FoWriteRoomUserRecord();
+    if (g_FoMatchActive) FoWriteGameUserRow();
+}
+
+// ---------------------------------------------------------------------------
+// HANGAR SCENE = the "shop_matrix" world (2026-11-10)
+// The character on the hangar's rotating platform is the player object of a locally hosted
+// world, Worlds\mp\shop_matrix.wld. GameClient loads it in exactly one place:
+// CGameClientShell::LoadShopWorld (FUN_101497a0: once per process, guarded by shell+0x2e95)
+// called from the script command Multiplayer.RoomJoin_PostGameLeave (FUN_1005e0f0: sets
+// shell+0x2ea0 = 1 first), which the Flash WaitRoom page issues only when it is entered from
+// the MAIN_MENU layer (= coming back from a match). Opening the hangar straight after login
+// therefore shows an empty platform. We do what RoomJoin_PostGameLeave does, on the first
+// hangar open. (FUN_10149870, the dead "HangerStart + load shop" routine, does the same.)
+// ---------------------------------------------------------------------------
+static const uintptr_t kFoGhidraGameClientBase      = 0x10000000;
+static const uintptr_t kFoGhidraPGameClientShell    = 0x104a8714;   // DAT_104a8714 = g_pGameClientShell
+static const uintptr_t kFoGhidraLoadShopWorld       = 0x101497a0;   // thiscall(shell, const char* world, int 0)
+static const char      kFoShopWorld[]               = "Worlds\\mp\\shop_matrix.wld";
+static bool g_FoShopWorldRequested = false;
+
+static bool FoLoadShopWorld(const char* reason) {
+    HMODULE h = GetModuleHandleA("GameClient.dll");
+    if (!h) { Log("[Proxy] LoadShopWorld(%s): GameClient.dll not found", reason); return false; }
+    const uintptr_t base = (uintptr_t)h;
+    uint8_t* shell = nullptr;
+    const uintptr_t fn = base + (kFoGhidraLoadShopWorld - kFoGhidraGameClientBase);
+    const char* world = kFoShopWorld;
+    uint32_t savedEsp = 0;
+    __try {
+        shell = *reinterpret_cast<uint8_t**>(base + (kFoGhidraPGameClientShell - kFoGhidraGameClientBase));
+        if (!shell) { Log("[Proxy] LoadShopWorld(%s): g_pGameClientShell is NULL", reason); return false; }
+        if (shell[0x2e95]) { Log("[Proxy] LoadShopWorld(%s): shop world already loaded (shell+0x2e95=1)", reason); return true; }
+        shell[0x2ea0] = 1;                           // as Multiplayer.RoomJoin_PostGameLeave
+        Log("[Proxy] LoadShopWorld(%s): shell=0x%p -> CGameClientShell::LoadShopWorld(\"%s\") at 0x%p", reason, shell, world, (void*)fn);
+        __asm {
+            mov savedEsp, esp
+            mov ecx, shell
+            push 0
+            push world
+            call fn
+            mov esp, savedEsp
+        }
+        g_FoShopWorldRequested = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        __asm { mov esp, savedEsp }
+        Log("[Proxy] LoadShopWorld(%s): EXCEPTION inside LoadShopWorld -- absorbed", reason);
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -916,6 +1089,10 @@ static void JobLoginSequence(const FoJob&) {
     FoWorldInitOnce();
     FoWriteProfile();
     Log("[Proxy] --- login sequence (offline) ---");
+    // ProudNet "connected" notification. GameClient's handler (0x1033FAE0) sets the network
+    // interface's "connected" byte (+0xc); Multiplayer.RoomLeave (the room's BACK button) is a
+    // no-op while that byte is 0 -- the original fires it when the TCP session comes up.
+    CallCb("IoConnected");
     CallCb("LOGIN_DATA");
     CallCb("MY_USER_INFO");
     CallCb("GATE_SERVER_INFO");
@@ -963,12 +1140,12 @@ static void JobRoomUserInfo(const FoJob&) {
     CallCb("ROOM_USER_INFO");
 }
 static void JobLeaveRoom(const FoJob&) {
+    // Exactly what the original does on AnswerLeaveSuccess: clear the room block + user slots,
+    // then LOBBY_JOIN. (sd+0x34 is left alone; no list pushes -- the lobby page asks for them.)
     g_FoRoom.active = false;
+    FoClearRoomBlock();
     FoWriteRoomList();
-    SD32(0x34) = 2;
-    CallCb("LOBBY_JOIN");                 // AnswerLeaveSuccess ends in LOBBY_JOIN
-    FoWriteLobbyUsers(); CallCb("LOBBY_USER_INFO");
-    CallCb("LOBBY_ROOM_INFO");
+    CallCb("LOBBY_JOIN");
 }
 static void JobLobbyUsers(const FoJob&) {
     FoWriteLobbyUsers();
@@ -1037,7 +1214,10 @@ static void FoPostCbArgs(const char* cbName, int argc, uint32_t a0, uint32_t a1 
 }
 
 // ----- hangar -----
-static void JobWindowOpen(const FoJob& j)  { FoOpenWindow((uint32_t)j.a); FoSyncInventoryToSd(); JobSimpleCb(j); }
+static void JobWindowOpen(const FoJob& j)  {
+    if (j.a == 5 && !g_FoShopWorldRequested) FoLoadShopWorld("first hangar open");
+    FoOpenWindow((uint32_t)j.a); FoSyncInventoryToSd(); JobSimpleCb(j);
+}
 static void JobWindowClose(const FoJob& j) { FoCloseWindow(); JobSimpleCb(j); }
 static void JobItemInfo(const FoJob&)      { FoSyncInventoryToSd(); CallCb("ITEM_INFO"); }
 static void JobMoney(const FoJob&)         { FoWriteMoney(); CallCb("HANGAR_MONEY"); }

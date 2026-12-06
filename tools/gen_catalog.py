@@ -8,7 +8,7 @@ import csv, sys, os, collections
 
 src = sys.argv[1]; out = sys.argv[2]
 def rd(name): return list(csv.DictReader(open(os.path.join(src, name), newline='')))
-items = rd('GameItem.csv'); funcs = {r['FunctionIndex']: r for r in rd('FunctionItem.csv')}; maps = rd('MapInfo.csv')
+items = rd('GameItem.csv'); classes = rd('ClassInfo.csv'); funcs = {r['FunctionIndex']: r for r in rd('FunctionItem.csv')}; maps = rd('MapInfo.csv')
 
 MIRRORED = set([0x0B,0x0C]) | set(range(0x15,0x1A)) | set(range(0x1F,0x23)) | set(range(0x2A,0x2E)) | {0x30,0x31,0x51}
 CUSTOM = set(range(0x3D,0x43))
@@ -60,5 +60,13 @@ with open(out, 'w', newline='\n') as f:
     w('static const FoCatMap g_FoMaps[] = {\n')
     for m in maps:
         w('  {%s, %s, %s, %s, %s, %s, %s, "%s", "%s"},\n' % (m['MapIndex'], m['MapMode'], m['UserDefault'] or 0, m['TimeDefault'] or 0, m['KillDefault'] or 0, m['RoundDefault'] or 0, m['Weapon'] or 0, m['MapName'], m['ModeName']))
-    w('};\nstatic const size_t g_FoMapCount = %d;\n' % len(maps))
+    w('};\nstatic const size_t g_FoMapCount = %d;\n\n' % len(maps))
+    # ClassInfo: level thresholds (several careers share a level -> one row per level)
+    lv = {}
+    for c in classes:
+        L = int(c['ClassLevel']); lv.setdefault(L, (int(c['ExpMin'] or 0), int(c['ExpMax'] or 0)))
+    w('struct FoCatClass { uint8_t level; uint32_t expMin; uint32_t expMax; };\n')
+    w('static const FoCatClass g_FoClasses[] = {\n')
+    for L in sorted(lv): w('  {%d, %d, %d},\n' % (L, lv[L][0], lv[L][1]))
+    w('};\nstatic const size_t g_FoClassCount = %d;\n' % len(lv))
 print('items', n, 'own', nown, 'custom', ncust, 'maps', len(maps))
