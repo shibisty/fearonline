@@ -1,0 +1,103 @@
+# Builds NewZNetwork/ZNetwork.dll (32-bit, MSVC) and packs it the way it sits in the game folder:
+#
+#     Game\ZNetwork.dll
+#
+# so the archive can be unpacked into the game root (the folder with Engine.exe) with "replace files".
+#
+#   * push to main / pull request touching NewZNetwork  -> build, archive attached to the run (Artifacts)
+#   * push of a tag v*  (git tag v0.1.0 && git push origin v0.1.0) -> build + GitHub Release with the archive
+#   * manual run (Actions -> Build ZNetwork.dll -> Run workflow) -> build; with a tag filled in, also a release
+#     (an existing release with that tag gets its archive replaced)
+name: Build ZNetwork.dll
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'NewZNetwork/**'
+      - '.github/workflows/build-znetwork.yml'
+  pull_request:
+    paths:
+      - 'NewZNetwork/**'
+      - '.github/workflows/build-znetwork.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish, e.g. v0.1.0 (empty = build only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # VS 2022, the toolchain build.bat is written for. windows-latest carries VS 2026 since June 2026;
+    # the build step below finds whichever Visual Studio is installed, so switching is a one-line change.
+    runs-on: windows-2022
+    permissions:
+      contents: write          # only used by the release step
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build (x86)
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          if not defined VSDIR echo Visual Studio with the C++ tools was not found& exit /b 1
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars32.bat"
+          rem build.bat checks that the x86 toolchain is really loaded and runs the one compile command
+          call NewZNetwork\build.bat
+          if errorlevel 1 exit /b 1
+
+      - name: Pack for the game folder
+        id: pack
+        shell: pwsh
+        run: |
+          $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG -replace '[^A-Za-z0-9._-]', '_' } else { $env:GITHUB_SHA.Substring(0, 7) }
+          $name = "FEAR-Online-ZNetwork-$ver"
+          New-Item -ItemType Directory -Force dist/Game | Out-Null
+          Copy-Item NewZNetwork/ZNetwork.dll dist/Game/
+          Compress-Archive -Path dist/Game -DestinationPath "$name.zip"
+          $dll  = Get-Item dist/Game/ZNetwork.dll
+          $hash = (Get-FileHash $dll -Algorithm SHA256).Hash.ToLower()
+          "name=$name" >> $env:GITHUB_OUTPUT
+          @(
+            "### $name"
+            ""
+            "| File | Size | SHA-256 |"
+            "|---|---|---|"
+            "| ``Game\ZNetwork.dll`` | $($dll.Length) bytes | ``$hash`` |"
+            ""
+            "Unpack into the game folder (the one with ``Engine.exe``) and let it replace files."
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Attach to the run
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish release
+        if: env.RELEASE_TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ZIP: ${{ steps.pack.outputs.name }}.zip
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ZIP" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ZIP" \
+              --target "$GITHUB_SHA" \
+              --title "ZNetwork.dll $RELEASE_TAG" \
+              --generate-notes \
+              --notes "Unpack the archive into the game folder (the one with \`Engine.exe\`) and let it replace files. It contains \`Game\\ZNetwork.dll\`; keep a copy of the original file if you want to go back."
+          fi

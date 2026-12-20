@@ -12,12 +12,44 @@
 #define FO_EXPORT extern "C" __declspec(dllexport)
 
 // ---------------------------------------------------------------------------
+// No "idle host" kick (2026-12-06)
+// The room screen (Flash class Common.KickManager in mp.gfx / main.gfx) starts a KICK_HOST_TIME = 10 s
+// countdown for the host when the room is full and everybody else is ready, and calls
+// "Multiplayer.KickRoom" (-> Send_ROOM_LEAVE) at zero. With bots the room is always full and ready,
+// so a host who does not press START within 10 s was thrown back to the lobby.
+// The decision is made in GameClient's player-list refresh (Ghidra 0x1005A51C..0x1005A52D):
+//     users == sd+0x448 (max) && users-1 == ready users  ->  mov bl,1  (SetMyKick / SetHostKick get it)
+// The `mov bl,1` at 0x1005A52B becomes `mov bl,0`. Safety net: a ROOM_LEAVE that comes out of
+// "Multiplayer.KickRoom" is ignored (see Send_ROOM_LEAVE).
+// ---------------------------------------------------------------------------
+static void FoNoHostIdleKick() {
+    static bool done = false;
+    if (done) return;
+    HMODULE gc = GetModuleHandleA("GameClient.dll");
+    if (!gc) return;
+    done = true;
+    uint8_t* p = (uint8_t*)gc + (0x1005A52B - kFoGhidraGameClientBase);
+    __try {
+        if (p[0] == 0xB3 && p[1] == 0x01 && p[2] == 0xEB && p[3] == 0x09) {
+            DWORD old = 0;
+            if (VirtualProtect(p, 2, PAGE_EXECUTE_READWRITE, &old)) {
+                p[1] = 0x00;
+                VirtualProtect(p, 2, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), p, 2);
+                Log("[Proxy] idle-host kick timer switched off (GameClient+0x5A52B: mov bl,1 -> mov bl,0)");
+            } else Log("[Proxy] idle-host kick: VirtualProtect failed -- only the KickRoom guard is active");
+        } else Log("[Proxy] idle-host kick: unexpected bytes %02X %02X %02X %02X at GameClient+0x5A52B -- only the KickRoom guard is active", p[0], p[1], p[2], p[3]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("[Proxy] idle-host kick: exception while patching"); }
+}
+
+// ---------------------------------------------------------------------------
 // Lobby / room
 // ---------------------------------------------------------------------------
 FO_EXPORT int Send_LOBBY_ROOM_CREATE_EX(const wchar_t* title, const wchar_t* password,
                                         int maxUsers, int mapIndex, int goalKill, int goalRound, int mode,
                                         int isPublic, int state, int notSent, int teamBalance, int instruction,
                                         int goalTime, int deathChat) {
+    FoNoHostIdleKick();
     wchar_t t[64], p[16];
     SafeWCopy(t, 64, title);
     SafeWCopy(p, 16, password);
@@ -82,6 +114,7 @@ FO_EXPORT int Send_ROOM_DETAIL_SETTING_EX(const wchar_t* title, const wchar_t* p
 }
 
 FO_EXPORT int Send_LOBBY_ROOM_ENTER(int roomNumber, const wchar_t* password, int extra) {
+    FoNoHostIdleKick();
     wchar_t p[16];
     SafeWCopy(p, 16, password);
     const uint32_t num = (uint32_t)(roomNumber & 0xFFFF);
@@ -138,6 +171,11 @@ FO_EXPORT int Send_LOBBY_LEAVE() {
     return 1;
 }
 FO_EXPORT int Send_ROOM_LEAVE() {
+    if (strcmp(g_LastDispatchName, "Multiplayer.KickRoom") == 0) {   // the room screen's idle kick, not the player's own decision
+        Log("[Proxy] Send_ROOM_LEAVE() from Multiplayer.KickRoom (idle kick) -- ignored, the player stays in the room");
+        strcpy_s(g_LastDispatchName, "<idle kick ignored>");   // only this one call
+        return 1;
+    }
     Log("[Proxy] Send_ROOM_LEAVE() -> back to the lobby");
     InterlockedExchange(&g_FoMatchActive, 0);
     FoRosterClearPlanned();

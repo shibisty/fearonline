@@ -212,6 +212,22 @@ cd C:\path\to\root\ZNetwork_new
 build.bat
 ```
 
+## Releases (GitHub Actions)
+
+`.github/workflows/build-znetwork.yml` builds `ZNetwork.dll` on GitHub:
+
+- every push to `main` (or pull request) that touches `NewZNetwork/` is built; the result is attached to the run under *Artifacts*;
+- pushing a tag `v*` publishes a release with `FEAR-Online-ZNetwork-<tag>.zip`:
+
+```
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+- the workflow can also be started by hand (*Actions → Build ZNetwork.dll → Run workflow*); with a tag filled in it publishes a release too.
+
+The archive holds `Game\ZNetwork.dll`. Unpack it into the game folder (the one with `Engine.exe`) and let it replace files.
+
 # Bots
 
 The replacement `ZNetwork.dll` can fill a room with bots. A bot is not a server-side dummy: it is a small **network client
